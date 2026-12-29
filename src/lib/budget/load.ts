@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { withBalanceRule } from './calc';
 import type { Budget, BudgetCategory, BudgetMember, Transaction } from '$lib/types';
 
 export interface LoadedBudget {
@@ -13,13 +14,16 @@ export interface LoadedBudget {
  * une seule lecture pour les deux, pour qu'un fichier exporté ne puisse pas
  * contenir autre chose que ce qu'on voit.
  *
+ * C'est aussi ici que la règle de répartition s'applique : tous les écrans
+ * reçoivent des lignes dont les parts communes sont déjà à jour.
+ *
  * null quand la ligne est absente — RLS filtre déjà, donc « pas membre » et
  * « n'existe pas » se confondent, et c'est voulu.
  */
 export async function loadBudget(supabase: SupabaseClient, id: string): Promise<LoadedBudget | null> {
   const { data: budget } = await supabase
     .from('budgets')
-    .select('id, owner_id, name, created_at')
+    .select('id, owner_id, name, balance_mode, created_at')
     .eq('id', id)
     .maybeSingle();
   if (!budget) return null;
@@ -46,13 +50,13 @@ export async function loadBudget(supabase: SupabaseClient, id: string): Promise<
       .order('position')
   ]);
 
+  const people = (members ?? []) as BudgetMember[];
+  const rows = (transactions ?? []).map((t) => ({ ...t, amount: Number(t.amount) })) as Transaction[];
+
   return {
     budget: budget as Budget,
-    members: (members ?? []) as BudgetMember[],
+    members: people,
     categories: (categories ?? []) as BudgetCategory[],
-    transactions: (transactions ?? []).map((t) => ({
-      ...t,
-      amount: Number(t.amount)
-    })) as Transaction[]
+    transactions: withBalanceRule(rows, people, (budget as Budget).balance_mode)
   };
 }

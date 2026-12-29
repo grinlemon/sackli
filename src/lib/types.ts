@@ -1,10 +1,20 @@
 export type TxKind = 'income' | 'expense';
 export type Frequency = 'monthly' | 'yearly';
 
+/**
+ * La règle d'équilibrage du commun :
+ * - `common` : même reste une fois le commun payé, le personnel venant ensuite ;
+ * - `total`  : même reste une fois **tout** payé, commun et personnel ;
+ * - `income` : chacun consacre la même part de son revenu au commun.
+ */
+export type BalanceMode = 'common' | 'total' | 'income';
+
 export interface Budget {
   id: string;
   owner_id: string;
   name: string;
+  /** La règle que suivent les dépenses communes ; null = répartition libre. */
+  balance_mode: BalanceMode | null;
   created_at: string;
 }
 

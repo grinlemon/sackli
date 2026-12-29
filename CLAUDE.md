@@ -170,13 +170,17 @@ Un panneau des paramètres projette, en direct, le reste de chacun si **toutes**
 
 Trois règles au choix (`BalanceMode`) : **même reste après le commun** (`common` — le personnel vient ensuite, chacun le sien), **même reste à la fin** (`total` — qui dépense plus pour lui porte moins de commun), **au prorata des revenus** (`income`, via `incomeWeights`). Un quatrième mode, **libre**, rend la main au curseur ; hors de lui, le curseur affiche ce que la règle calcule sans se laisser déplacer. Changer de mode recalcule tout de suite, mais rien ne s'écrit avant « Appliquer ».
 
-La règle n'est **pas stockée** : elle ne sert qu'à calculer des parts, et seules les parts s'écrivent — pas de colonne, rien à porter dans l'export, l'import ou la duplication. L'écran la **retrouve** à l'ouverture (`detectBalanceChoice`) en recalculant chaque règle et en la comparant à la répartition en vigueur (`appliedCommonWeights`), au centième de pourcent près, la précision d'écriture. Si les montants ont bougé depuis, plus aucune règle ne tombe juste et l'écran s'ouvre en libre — ce qui est exact : la répartition appliquée ne suit plus la règle.
+La règle est **stockée, ses parts ne le sont pas** : `budgets.balance_mode` ([migration](supabase/migrations/20261229190000_balance_mode.sql)) la retient, `null` valant libre, et `withBalanceRule()` en déduit les parts des lignes communes — dans `loadBudget()` pour tous les écrans et l'export, dans `BudgetState` après chaque modification. Des parts écrites se périmaient au premier montant changé, et il fallait revenir réappliquer la règle à la main. Sous une règle, des splits qui traîneraient en base sur une ligne commune sont donc ignorés ; toute nouvelle lecture des lignes doit passer par `withBalanceRule()`.
+
+Sous une règle, `SplitEditor` montre les parts d'une dépense commune sans les laisser régler. `BudgetState.release()` quitte la règle : les parts du moment s'écrivent sur toutes les lignes communes, et chacune redevient libre.
+
+`set_common_split(target, mode, weights)` est la seule écriture, pour que règle et parts changent ensemble. Elle est `security definer` avec contrôle d'accès explicite : tout membre peut régler la répartition, alors que la policy de `budgets` réserve l'update au propriétaire. `duplicate_budget()` et `import_budget()` emportent la règle ; un fichier exporté avant elle se relit en libre.
 
 L'égalisation a une forme close, pas d'approche itérative : `reste_i = disponible_i − part_i`, où le disponible vaut le revenu (`common`) ou le revenu moins le perso (`total`), et les parts totalisent le commun ; les égaliser toutes à R donne `R = (Σ disponible_i − commun) / n` puis `part_i = disponible_i − R`. Un membre dont le disponible tombe sous R obtiendrait une part négative — il serait payé par les autres : on l'écarte à zéro et on recommence sans lui, quitte à ne plus égaliser parfaitement.
 
 Les parts partent sur une **base de 10 000, pas 100** : `transaction_splits.weight` est un `smallint`, et au centième de pourcent l'égalisation tombe juste au centime près au lieu de laisser quelques francs d'écart. Rien d'autre dans l'app ne s'en aperçoit, `shareOf` normalisant les poids ligne par ligne.
 
-L'action fait table rase des splits des lignes communes avant d'écrire : une ligne réglée à la main doit suivre, sinon « toutes les lignes communes » serait faux. Et des parts **égales** ne sont pas matérialisées — c'est le défaut implicite du modèle, on supprime les lignes plutôt que d'écrire ce qui va de soi.
+Appliquer fait table rase des splits des lignes communes : une ligne réglée à la main doit suivre, sinon « toutes les lignes communes » serait faux. Et des parts **égales** ne sont pas matérialisées (`storedWeights`) — c'est le défaut implicite du modèle, on supprime les lignes plutôt que d'écrire ce qui va de soi.
 
 ## Diagramme de flux
 
@@ -209,6 +213,8 @@ Le shell de l'app (`h-screen` + `<main>` comme conteneur de scroll) ne survit pa
 La grille n'utilise pas de form actions : [src/lib/budget/state.svelte.ts](src/lib/budget/state.svelte.ts) fait une mise à jour optimiste locale puis une écriture debouncée (400 ms). Les selects écrivent avec `delay = 0`, les champs libres sont debouncés.
 
 `flush()` **exécute** les écritures en attente, il ne les annule pas — il est appelé sur `beforeNavigate` et `beforeunload`. Une modification de cette classe qui laisserait tomber des écritures en attente est une perte de données silencieuse.
+
+Le chargement d'un budget est partagé par ses écrans et ne se rejoue pas en passant de l'un à l'autre : en quittant la grille, `BudgetView` attend la fin des écritures puis appelle `invalidate('budget:lines')`. Sans cela, l'Analyse montrerait les montants d'avant.
 
 `BudgetState` est instancié dans un `$derived` : il se reconstruit quand `data` change (navigation, invalidation), avec une copie défensive du tableau venu du `load`.
 

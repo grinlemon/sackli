@@ -1,4 +1,4 @@
-import type { Budget, BudgetCategory, BudgetMember, Frequency, Transaction, TxKind } from '$lib/types';
+import type { BalanceMode, Budget, BudgetCategory, BudgetMember, Frequency, Transaction, TxKind } from '$lib/types';
 
 /**
  * Sauvegarde d'un budget en JSON, pour le rapatrier ailleurs — typiquement du
@@ -54,7 +54,8 @@ export interface BudgetBackup {
   format: typeof BACKUP_FORMAT;
   version: typeof BACKUP_VERSION;
   exported_at: string;
-  budget: { name: string };
+  /** `balance_mode` : la règle du commun, null si la répartition est libre. */
+  budget: { name: string; balance_mode: BalanceMode | null };
   members: BackupMember[];
   categories: BackupCategory[];
   transactions: BackupTransaction[];
@@ -93,7 +94,7 @@ export function toBackup(src: BackupSource, userId: string, now: Date): BudgetBa
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
     exported_at: now.toISOString(),
-    budget: { name: src.budget.name },
+    budget: { name: src.budget.name, balance_mode: src.budget.balance_mode },
     members: members.map((m) => ({
       ref: memberRef.get(m.id)!,
       display_name: m.display_name,
@@ -171,6 +172,11 @@ function readBackup(raw: unknown): BudgetBackup {
 
   const budget = obj(root.budget, 'Le budget');
   const name = text(budget.name, 'Le nom du budget');
+  // Absente des fichiers exportés avant la règle : ils restent lisibles, en libre.
+  const balance_mode =
+    budget.balance_mode == null
+      ? null
+      : oneOf(budget.balance_mode, ['common', 'total', 'income'] as const, 'La règle de répartition');
 
   const members = list(root.members, 'La liste des membres').map((raw, i): BackupMember => {
     const at = `Membre ${i + 1}`;
@@ -261,7 +267,7 @@ function readBackup(raw: unknown): BudgetBackup {
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
     exported_at: typeof root.exported_at === 'string' ? root.exported_at : '',
-    budget: { name },
+    budget: { name, balance_mode },
     members,
     categories,
     transactions

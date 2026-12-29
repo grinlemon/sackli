@@ -1,3 +1,5 @@
+import type { BalanceMode } from '$lib/types';
+
 /**
  * Largeur plancher de la grille. Elle est calculée, pas choisie : c'est ce
  * qu'il faut pour que la colonne Catégorie affiche en entier l'étiquette la
@@ -25,3 +27,10 @@ export const GRID_MIN_W = 'min-w-[1060px]';
  */
 export const GRID_COLS =
   `grid grid-cols-[64px_minmax(0,1.25fr)_76px_minmax(0,1.65fr)_82px_minmax(0,0.72fr)_minmax(0,1.36fr)_84px_minmax(0,0.64fr)_22px] items-center gap-x-1.5 ${GRID_MIN_W}`;
+
+/** Le nom des règles d'équilibrage du commun, le même dans les paramètres et la grille. */
+export const BALANCE_LABELS: Record<BalanceMode, string> = {
+  common: 'Même reste après le commun',
+  total: 'Même reste à la fin',
+  income: 'Au prorata des revenus'
+};

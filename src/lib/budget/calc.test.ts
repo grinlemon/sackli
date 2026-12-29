@@ -1,10 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import type { BudgetMember, Transaction } from '$lib/types';
+import type { BalanceMode, BudgetMember, Transaction } from '$lib/types';
 import {
   appliedCommonWeights,
   balanceSpread,
-  detectBalanceChoice,
-  type BalanceMode,
   balancedCommonWeights,
   commonTotal,
   householdSummary,
@@ -17,6 +15,8 @@ import {
   wholePercents,
   memberFlow,
   simulateCommonSplit,
+  storedWeights,
+  withBalanceRule,
   memberBreakdown,
   monthlyAmount,
   shareOf,
@@ -386,36 +386,52 @@ describe('équilibrage de la charge commune', () => {
     });
   });
 
-  describe('retrouver la règle appliquée', () => {
-    /** Ce qu'écrit l'action `balanceCommon` : les parts, en base 10 000, sur chaque ligne commune. */
-    const applied = (lines: Transaction[], rule: BalanceMode) => {
-      const weights = balancedCommonWeights(lines, members, rule);
-      const splits = members.map((m) => ({
-        transaction_id: 't',
-        member_id: m.id,
-        weight: Math.round((weights.get(m.id) ?? 0) * 100)
-      }));
-      return lines.map((t) => (t.kind === 'expense' && t.member_id === null ? { ...t, splits } : t));
-    };
+  describe('une règle suivie par le budget', () => {
+    const RULES: BalanceMode[] = ['common', 'total', 'income'];
+    const restes = (lines: Transaction[]) =>
+      members.map((m) => memberBreakdown(lines, m, members).remaining);
 
-    it.each(['common', 'total', 'income'] as BalanceMode[])('reconnaît la règle %s', (rule) => {
-      expect(detectBalanceChoice(applied(budget, rule), members)).toBe(rule);
+    it.each(RULES)('règle %s : les lignes communes portent les parts qu\'elle calcule', (rule) => {
+      const applied = appliedCommonWeights(withBalanceRule(budget, members, rule), members);
+      const target = balancedCommonWeights(budget, members, rule);
+      for (const m of members) expect(applied.get(m.id)).toBeCloseTo(target.get(m.id)!, 1);
     });
 
-    it('une répartition qu\'aucune règle n\'explique est libre', () => {
-      // Parts égales implicites, alors que revenus et personnel diffèrent.
-      expect(detectBalanceChoice(budget, members)).toBe('free');
+    it('un montant modifié déplace les parts : les restes redeviennent égaux', () => {
+      const avant = withBalanceRule(budget, members, 'total');
+      const modifie = avant.map((t) => (t.id === 'rj' ? { ...t, amount: 5000 } : t));
+      expect(Math.abs(restes(modifie)[0] - restes(modifie)[1])).toBeGreaterThan(100);
+
+      const [g, i] = restes(withBalanceRule(modifie, members, 'total'));
+      expect(Math.abs(g - i)).toBeLessThan(1);
     });
 
-    it('si les montants ont bougé depuis, la règle ne tient plus : libre', () => {
-      const lignes = applied(budget, 'common').map((t) => (t.id === 'rj' ? { ...t, amount: 5000 } : t));
-      expect(detectBalanceChoice(lignes, members)).toBe('free');
+    it('remplace les parts déjà posées, sur les seules dépenses communes', () => {
+      const splits = [{ transaction_id: 'x', member_id: 'g', weight: 1 }];
+      // Les revenus gardent les leurs : ils fixent le 60/40 attendu.
+      const lignes = budget.map((t) => (t.kind === 'income' ? t : { ...t, splits }));
+      const next = withBalanceRule(lignes, members, 'income');
+      for (const t of next) {
+        const commune = t.kind === 'expense' && t.member_id === null;
+        expect(t.splits).toEqual(
+          commune
+            ? [
+                { transaction_id: t.id, member_id: 'g', weight: 6000 },
+                { transaction_id: t.id, member_id: 'i', weight: 4000 }
+              ]
+            : lignes.find((l) => l.id === t.id)!.splits
+        );
+      }
     });
 
-    it('lit la répartition en vigueur, toutes lignes communes confondues', () => {
-      const weights = appliedCommonWeights(applied(budget, 'income'), members);
-      expect(weights.get('g')).toBeCloseTo(60, 8);
-      expect(weights.get('i')).toBeCloseTo(40, 8);
+    it('sans règle, ne touche à rien', () => {
+      expect(withBalanceRule(budget, members, null)).toBe(budget);
+    });
+
+    it('à parts égales, ne matérialise rien', () => {
+      const sansRevenu = [tx({ id: 'c', amount: 2000, member_id: null })];
+      expect(withBalanceRule(sansRevenu, members, 'income')[0].splits).toEqual([]);
+      expect(storedWeights(new Map([['g', 50], ['i', 50]]), members)).toBeNull();
     });
   });
 

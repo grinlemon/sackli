@@ -8,10 +8,11 @@
     balanceSpread,
     balancedCommonWeights,
     commonTotal,
-    detectBalanceChoice,
+    isCommonExpense,
     simulateCommonSplit,
     type BalanceChoice
   } from '$lib/budget/calc';
+  import { BALANCE_LABELS } from '$lib/budget/ui';
   import { money, pct } from '$lib/format';
   import { categoryTree, memberStatus } from '$lib/types';
 
@@ -43,15 +44,12 @@
   const applied = () => toRecord(appliedCommonWeights(data.transactions, data.members));
   const initial = $derived(applied());
 
-  /**
-   * La règle choisie. Elle n'est pas stockée : à l'ouverture, on la retrouve en
-   * reconnaissant la répartition en vigueur (`detectBalanceChoice`), et une
-   * répartition qu'aucune règle n'explique s'ouvre en mode libre.
-   */
-  const detected = () => detectBalanceChoice(data.transactions, data.members);
-  let mode = $state<BalanceChoice>(detected());
+  /** Ce que le budget suit aujourd'hui : une règle, ou des parts libres. */
+  const current = $derived<BalanceChoice>(data.budget.balance_mode ?? 'free');
+  /** Le choix à l'écran. Il repart de la base quand les données changent. */
+  let mode = $derived<BalanceChoice>(data.budget.balance_mode ?? 'free');
   /** Les parts posées au curseur — ne servent qu'en mode libre. */
-  let freeParts = $state<Record<string, number>>(applied());
+  let freeParts = $derived<Record<string, number>>(applied());
 
   /** Simulation seule : rien de tout ceci n'atteint la base avant « Appliquer ». */
   const parts = $derived(
@@ -67,19 +65,19 @@
   const MODES: { value: BalanceChoice; label: string; hint: string; gap: string }[] = [
     {
       value: 'common',
-      label: 'Même reste après le commun',
+      label: BALANCE_LABELS.common,
       hint: 'Chacun garde la même somme une fois le commun payé ; ses dépenses personnelles viennent ensuite, à sa charge.',
       gap: 'Écart après le commun'
     },
     {
       value: 'total',
-      label: 'Même reste à la fin',
+      label: BALANCE_LABELS.total,
       hint: 'Chacun garde la même somme une fois tout payé : qui dépense plus pour lui-même porte moins de commun.',
       gap: 'Écart entre les restes'
     },
     {
       value: 'income',
-      label: 'Au prorata des revenus',
+      label: BALANCE_LABELS.income,
       hint: 'Chacun consacre au commun la même part de son revenu.',
       gap: 'Écart d’effort'
     },
@@ -95,9 +93,13 @@
   /** Écart de ce que la règle cherche à égaliser — zéro quand elle est tenue. */
   const spread = $derived(balanceSpread(rows, mode));
   // Les parts s'écrivent au centième de pourcent : en deçà, c'est l'arrondi, pas un changement.
+  // Une règle, elle, n'a que son nom à comparer : ses parts suivent d'elles-mêmes.
   const dirty = $derived(
-    data.members.some((m) => Math.abs((parts[m.id] ?? 0) - (initial[m.id] ?? 0)) > 0.02)
+    mode !== current ||
+      (mode === 'free' &&
+        data.members.some((m) => Math.abs((parts[m.id] ?? 0) - (initial[m.id] ?? 0)) > 0.02))
   );
+  const commonCount = $derived(data.transactions.filter(isCommonExpense).length);
 
   /**
    * Ce qui sera réellement écrit : la part normalisée de chaque membre, prise
@@ -241,7 +243,8 @@
     <p class="mt-2 mb-4 text-[12px] text-muted">
       Choisissez une règle, ou placez le curseur vous-même en mode libre : le reste de chacun se
       recalcule en direct. <b>Rien n'est enregistré tant que vous n'appliquez pas</b> — et appliquer
-      remplace la répartition de toutes les lignes communes, y compris celles réglées à la main.
+      remplace la répartition de toutes les lignes communes, y compris celles réglées à la main. Une
+      fois appliquée, une règle reste active : les parts se recalculent à chaque modification du budget.
     </p>
 
     {#if data.members.length < 2}
@@ -400,6 +403,10 @@
             };
           }}
           class="ml-auto flex items-center gap-3 max-sm:w-full">
+          {#if current !== 'free' && !dirty}
+            <span class="text-[12px] text-deep">✓ Règle active, recalculée automatiquement</span>
+          {/if}
+          <input type="hidden" name="mode" value={mode} />
           {#each submitted as part (part.id)}
             <input type="hidden" name="part_{part.id}" value={part.part} />
           {/each}
@@ -412,8 +419,10 @@
           >
             {#if applying}
               <Spinner />Application…
+            {:else if mode === 'free'}
+              Appliquer à {commonCount} ligne{commonCount > 1 ? 's' : ''}
             {:else}
-              Appliquer à {data.transactions.filter((t) => t.kind === 'expense' && t.member_id === null).length} lignes
+              Appliquer la règle
             {/if}
           </button>
         </form>
