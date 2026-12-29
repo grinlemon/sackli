@@ -1,7 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { describe, expect, it } from 'vitest';
 import type { BudgetMember, Transaction } from '$lib/types';
-import { memberBreakdown } from './calc';
+import { appliedCommonWeights, memberBreakdown } from './calc';
 import { BudgetState } from './state.svelte';
 
 const member = (id: string, position: number): BudgetMember => ({
@@ -25,6 +25,7 @@ function recorder(rpcError: { message: string } | null = null) {
   const calls: unknown[] = [];
   const query = (label: string) => ({
     eq: async () => {
+      await new Promise((r) => setTimeout(r, 5));
       log.push(label);
       return { error: null };
     }
@@ -33,9 +34,11 @@ function recorder(rpcError: { message: string } | null = null) {
     from: (table: string) => ({
       update: () => query(`update ${table}`),
       delete: () => query(`delete ${table}`),
-      insert: async () => {
+      insert: (row: object) => {
         log.push(`insert ${table}`);
-        return { error: null };
+        return Object.assign(Promise.resolve({ error: null }), {
+          select: () => ({ single: async () => ({ data: { ...row, id: 'nouvelle' }, error: null }) })
+        });
       }
     }),
     rpc: async (name: string, args: unknown) => {
@@ -71,6 +74,18 @@ describe('BudgetState sous une règle', () => {
     expect(gap(sheet)).toBeLessThan(1);
   });
 
+  it("suit aussi les parts d'un revenu et d'une dépense personnelle", () => {
+    const revenus = new BudgetState(null, 'b', lines(), members, 'income');
+    revenus.setWeights('rg', new Map([['g', 50], ['i', 50]]));
+    expect(appliedCommonWeights(revenus.transactions, members).get('g')).toBeCloseTo(30, 1);
+    revenus.clearWeights('rg');
+    expect(appliedCommonWeights(revenus.transactions, members).get('g')).toBeCloseTo(60, 1);
+
+    const restes = new BudgetState(null, 'b', lines(), members, 'total');
+    restes.setWeights('perso', new Map([['g', 60], ['i', 40]]));
+    expect(gap(restes)).toBeLessThan(1);
+  });
+
   it("n'écrit que la modification, jamais les parts recalculées", async () => {
     const { client, log } = recorder();
     const sheet = new BudgetState(client, 'b', lines(), members, 'income');
@@ -94,7 +109,30 @@ describe('BudgetState sous une règle', () => {
   });
 });
 
+describe('BudgetState — flush', () => {
+  it('attend une écriture déjà partie, pas seulement celles en attente', async () => {
+    const { client, log } = recorder();
+    const sheet = new BudgetState(client, 'b', lines(), members);
+    sheet.patch('ri', { amount: 5000 }, 0);
+    await new Promise((r) => setTimeout(r, 2));
+    expect(log).toEqual([]);
+    await sheet.flush();
+    expect(log).toEqual(['update transactions']);
+  });
+});
+
 describe('BudgetState — quitter la règle', () => {
+  it("une ligne ajoutée entre-temps s'insère après, avec les parts que l'écran montre", async () => {
+    const { client, log } = recorder();
+    const sheet = new BudgetState(client, 'b', lines(), members, 'income');
+    sheet.patch('ri', { amount: 5000 });
+    const done = sheet.release();
+    const id = await sheet.add();
+    await done;
+    expect(log).toEqual(['update transactions', 'set_common_split', 'insert transactions']);
+    expect(weights(sheet, id!)).toEqual([]);
+  });
+
   it('écrit les parts du moment, après les modifications en attente et avant les suivantes', async () => {
     const { client, log, calls } = recorder();
     const sheet = new BudgetState(client, 'b', lines(), members, 'income');

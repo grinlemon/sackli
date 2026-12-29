@@ -27,6 +27,8 @@ export class BudgetState {
   #members: BudgetMember[];
   /** Le passage en libre, tant qu'il s'écrit : les autres écritures l'attendent. */
   #releasing: Promise<void> | null = null;
+  /** Les écritures parties mais pas encore finies : `flush()` les attend aussi. */
+  #inFlight = new Set<Promise<unknown>>();
   #pending = new Map<string, { timer: ReturnType<typeof setTimeout>; run: () => PromiseLike<unknown> }>();
 
   constructor(
@@ -99,7 +101,17 @@ export class BudgetState {
     this.#pending.set(key, { timer, run });
   }
 
-  async #fire(key: string) {
+  #track<T>(write: Promise<T>): Promise<T> {
+    const done = write.finally(() => this.#inFlight.delete(done));
+    this.#inFlight.add(done);
+    return done;
+  }
+
+  #fire(key: string): Promise<void> {
+    return this.#track(this.#write(key));
+  }
+
+  async #write(key: string) {
     const entry = this.#pending.get(key);
     if (!entry) return;
     clearTimeout(entry.timer);
@@ -110,10 +122,14 @@ export class BudgetState {
     this.error = error ? `Enregistrement impossible : ${error.message}` : null;
   }
 
-  /** Exécute immédiatement les écritures en attente — pas d'annulation silencieuse. */
+  /**
+   * Exécute immédiatement les écritures en attente — pas d'annulation silencieuse —
+   * et attend celles qui sont déjà parties : au retour, la base est à jour.
+   */
   async flush() {
     const releasing = this.#releasing;
-    await Promise.all([...this.#pending.keys()].map((key) => this.#fire(key)));
+    for (const key of [...this.#pending.keys()]) void this.#fire(key);
+    await Promise.all(this.#inFlight);
     await releasing;
   }
 
@@ -176,6 +192,8 @@ export class BudgetState {
       weight
     }));
     tx.splits = rows;
+    // Les parts d'un revenu ou d'une dépense personnelle entrent dans la règle.
+    this.#applyRule();
 
     this.#schedule(`splits:${id}`, async () => {
       await this.#db.from('transaction_splits').delete().eq('transaction_id', id);
@@ -193,6 +211,7 @@ export class BudgetState {
     const tx = this.transactions.find((t) => t.id === id);
     if (!tx) return;
     tx.splits = [];
+    this.#applyRule();
     this.#schedule(`splits:${id}`, () =>
       this.#db.from('transaction_splits').delete().eq('transaction_id', id)
     );
@@ -217,6 +236,9 @@ export class BudgetState {
   }
 
   async add() {
+    // Pendant qu'on quitte la règle, une ligne insérée trop tôt recevrait en base
+    // des parts que l'écran ne montre pas.
+    await this.#releasing;
     const position = this.transactions.reduce((max, t) => Math.max(max, t.position), -1) + 1;
     const draft = {
       budget_id: this.#budgetId,
@@ -237,13 +259,15 @@ export class BudgetState {
       return tx.id;
     }
 
-    const { data, error } = await this.#db
-      .from('transactions')
-      .insert(draft)
-      .select(
-        'id, budget_id, name, kind, amount, category_id, frequency, member_id, account, position'
-      )
-      .single();
+    const insert = async () =>
+      this.#db
+        .from('transactions')
+        .insert(draft)
+        .select(
+          'id, budget_id, name, kind, amount, category_id, frequency, member_id, account, position'
+        )
+        .single();
+    const { data, error } = await this.#track(insert());
 
     if (error || !data) {
       this.error = `Ajout impossible : ${error?.message ?? 'inconnu'}`;
@@ -263,7 +287,8 @@ export class BudgetState {
     this.#applyRule();
     if (!this.#supabase) return;
 
-    const { error } = await this.#db.from('transactions').delete().eq('id', id);
+    const drop = async () => this.#db.from('transactions').delete().eq('id', id);
+    const { error } = await this.#track(drop());
     if (error) {
       this.transactions.splice(index, 0, removed); // rollback
       this.#applyRule();
