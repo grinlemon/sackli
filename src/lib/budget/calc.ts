@@ -1,4 +1,4 @@
-import type { BudgetMember, Transaction } from '$lib/types';
+import type { BalanceMode, BudgetMember, Transaction, TransactionSplit } from '$lib/types';
 
 /**
  * Montant ramené au mois. TOUT passe par ici : la répartition entre membres
@@ -234,14 +234,6 @@ export interface BalanceRow {
   remaining: number;
 }
 
-/**
- * La règle d'équilibrage du commun :
- * - `common` : même reste une fois le commun payé, le personnel venant ensuite ;
- * - `total`  : même reste une fois **tout** payé, commun et personnel ;
- * - `income` : chacun consacre la même part de son revenu au commun.
- */
-export type BalanceMode = 'common' | 'total' | 'income';
-
 /** Revenu moins dépenses personnelles : ce dont le membre dispose pour le commun. */
 function availableFor(
   transactions: Transaction[],
@@ -257,10 +249,15 @@ function availableFor(
   return { income, personal };
 }
 
+/** Une dépense commune : ce que partage la répartition, et ce que suit la règle. */
+export function isCommonExpense(tx: Pick<Transaction, 'kind' | 'member_id'>): boolean {
+  return tx.kind === 'expense' && tx.member_id === null;
+}
+
 /** Total mensuel des dépenses communes — l'assiette que la répartition partage. */
 export function commonTotal(transactions: Transaction[]): number {
   return transactions
-    .filter((tx) => tx.kind === 'expense' && tx.member_id === null)
+    .filter(isCommonExpense)
     .reduce((a, tx) => a + monthlyAmount(tx), 0);
 }
 
@@ -375,26 +372,45 @@ export function appliedCommonWeights(
 }
 
 /**
- * La règle que suit la répartition en vigueur, retrouvée en recalculant chacune.
- * C'est ce qui permet de rouvrir l'écran sur la règle choisie **sans la
- * stocker** : seules les parts sont en base, et elles suffisent à la reconnaître.
+ * Des pourcentages en poids à stocker, sur une base de 10 000 plutôt que 100 :
+ * `weight` est un `smallint`, et au centième de pourcent l'égalisation des
+ * restes tombe juste au lieu de laisser quelques francs d'écart. `shareOf`
+ * normalise ligne par ligne, le reste de l'app n'y voit rien.
  *
- * Les parts sont écrites au centième de pourcent : la tolérance couvre cet
- * arrondi, rien de plus. Si les montants ont bougé depuis, plus aucune règle ne
- * tombe juste et l'on retombe sur `free` — ce qui est exact : la répartition
- * appliquée ne suit plus la règle. Quand plusieurs règles coïncident (revenus
- * égaux, aucun personnel), la première de `rules` l'emporte, et ses parts sont
- * de toute façon les mêmes.
+ * null si les parts sont égales : c'est le défaut implicite du modèle, on
+ * n'écrit pas ce qui va de soi.
  */
-export function detectBalanceChoice(
+export function storedWeights(
+  percents: Map<string, number>,
+  members: BudgetMember[]
+): Map<string, number> | null {
+  const weights = members.map((m) => Math.max(Math.round((percents.get(m.id) ?? 0) * 100), 0));
+  if (weights.every((w) => w === weights[0])) return null;
+  return new Map(members.map((m, k) => [m.id, weights[k]]));
+}
+
+/**
+ * Les lignes, avec sur chaque dépense commune les parts que dicte la règle du
+ * budget. Sous une règle, ces parts ne sont **jamais lues en base** : elles se
+ * déduisent des montants, et ne peuvent donc pas se périmer quand l'un d'eux
+ * change. Sans règle (null), les lignes ressortent telles quelles.
+ */
+export function withBalanceRule(
   transactions: Transaction[],
   members: BudgetMember[],
-  rules: BalanceMode[] = ['common', 'total', 'income']
-): BalanceChoice {
-  const applied = appliedCommonWeights(transactions, members);
-  const close = (a: Map<string, number>) =>
-    members.every((m) => Math.abs((a.get(m.id) ?? 0) - (applied.get(m.id) ?? 0)) < 0.02);
-  return rules.find((rule) => close(balancedCommonWeights(transactions, members, rule))) ?? 'free';
+  mode: BalanceMode | null
+): Transaction[] {
+  if (!mode) return transactions;
+  const weights = storedWeights(balancedCommonWeights(transactions, members, mode), members);
+  return transactions.map((tx) => {
+    if (!isCommonExpense(tx)) return tx;
+    const splits: TransactionSplit[] = [...(weights ?? [])].map(([member_id, weight]) => ({
+      transaction_id: tx.id,
+      member_id,
+      weight
+    }));
+    return { ...tx, splits };
+  });
 }
 
 /**

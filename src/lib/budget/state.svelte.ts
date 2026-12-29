@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type { BudgetMember, Transaction } from '$lib/types';
-import { defaultWeights } from './calc';
+import type { BalanceMode, BudgetMember, Transaction } from '$lib/types';
+import { appliedCommonWeights, defaultWeights, isCommonExpense, storedWeights, withBalanceRule } from './calc';
 
 const DEBOUNCE_MS = 400;
 
@@ -11,27 +11,80 @@ const DEBOUNCE_MS = 400;
  * Sans client Supabase (`null`), c'est la démo : la mise à jour locale a lieu
  * comme d'habitude, mais aucune écriture n'est jamais programmée. Le budget
  * vit le temps de l'onglet, et nulle part ailleurs.
+ *
+ * Quand le budget suit une règle de répartition, les parts des dépenses
+ * communes se recalculent ici après chaque modification. Elles ne s'écrivent
+ * pas : la base retient la règle, et le chargement refait le même calcul.
  */
 export class BudgetState {
   transactions = $state<Transaction[]>([]);
   error = $state<string | null>(null);
+  /** La règle que suivent les dépenses communes ; null = répartition libre. */
+  balanceMode = $state<BalanceMode | null>(null);
 
   #supabase: SupabaseClient | null;
   #budgetId: string;
   #members: BudgetMember[];
+  /** Le passage en libre, tant qu'il s'écrit : les autres écritures l'attendent. */
+  #releasing: Promise<void> | null = null;
   #pending = new Map<string, { timer: ReturnType<typeof setTimeout>; run: () => PromiseLike<unknown> }>();
 
   constructor(
     supabase: SupabaseClient | null,
     budgetId: string,
     transactions: Transaction[],
-    members: BudgetMember[]
+    members: BudgetMember[],
+    balanceMode: BalanceMode | null = null
   ) {
     this.#supabase = supabase;
     this.#budgetId = budgetId;
     // Copie défensive : la grille ne doit pas muter le tableau venu du load.
     this.transactions = transactions.map((t) => ({ ...t }));
     this.#members = members;
+    this.balanceMode = balanceMode;
+  }
+
+  /** Vrai si les parts de cette ligne viennent de la règle, pas de la ligne elle-même. */
+  followsRule(tx: Transaction): boolean {
+    return this.balanceMode !== null && isCommonExpense(tx);
+  }
+
+  /** Remet les parts du commun d'accord avec les montants. À appeler après toute modification. */
+  #applyRule() {
+    if (!this.balanceMode) return;
+    const ruled = withBalanceRule(this.transactions, this.#members, this.balanceMode);
+    this.transactions.forEach((tx, i) => {
+      if (isCommonExpense(tx)) tx.splits = ruled[i].splits;
+    });
+  }
+
+  /**
+   * Quitte la règle pour une répartition libre. Les parts du moment sont
+   * écrites sur les lignes : rien ne bouge à l'écran, mais elles ne suivront
+   * plus les montants et chaque ligne se règle de nouveau à la main.
+   */
+  async release() {
+    const previous = this.balanceMode;
+    if (!previous) return;
+    const weights = storedWeights(appliedCommonWeights(this.transactions, this.#members), this.#members);
+    this.balanceMode = null;
+    if (!this.#supabase) return;
+
+    // Les écritures déjà en attente passent d'abord : une ligne qui vient de
+    // devenir commune doit l'être en base pour recevoir ses parts.
+    const before = this.flush();
+    this.#releasing = before.then(async () => {
+      const { error } = await this.#db.rpc('set_common_split', {
+        target: this.#budgetId,
+        mode: null,
+        weights: weights && Object.fromEntries(weights)
+      });
+      if (!error) return;
+      this.balanceMode = previous;
+      this.#applyRule();
+      this.error = `Enregistrement impossible : ${error.message}`;
+    });
+    await this.#releasing;
   }
 
   /** Le client, pour les écritures — que `#schedule` ne lance jamais en démo. */
@@ -51,6 +104,7 @@ export class BudgetState {
     if (!entry) return;
     clearTimeout(entry.timer);
     this.#pending.delete(key);
+    await this.#releasing;
 
     const { error } = (await entry.run()) as { error?: { message: string } | null };
     this.error = error ? `Enregistrement impossible : ${error.message}` : null;
@@ -58,7 +112,9 @@ export class BudgetState {
 
   /** Exécute immédiatement les écritures en attente — pas d'annulation silencieuse. */
   async flush() {
+    const releasing = this.#releasing;
     await Promise.all([...this.#pending.keys()].map((key) => this.#fire(key)));
+    await releasing;
   }
 
   get saving() {
@@ -68,7 +124,12 @@ export class BudgetState {
   patch(id: string, fields: Partial<Transaction>, delay = DEBOUNCE_MS) {
     const tx = this.transactions.find((t) => t.id === id);
     if (!tx) return;
+    // Entre revenu et dépense, une ligne commune entre sous la règle ou en sort :
+    // les parts d'avant ne valent plus pour ce qu'elle devient.
+    const crossing = fields.kind && fields.kind !== tx.kind && tx.member_id === null;
     Object.assign(tx, fields);
+    if (this.balanceMode && crossing) this.clearWeights(id);
+    this.#applyRule();
 
     const { splits, ...persisted } = fields as Partial<Transaction> & { splits?: unknown };
     void splits;
@@ -88,6 +149,7 @@ export class BudgetState {
     if (!tx) return;
     tx.member_id = memberId;
     tx.splits = [];
+    this.#applyRule();
     // Une répartition encore en attente visait l'ancien rattachement : la
     // rejouer après la suppression ci-dessous réécrirait des poids périmés.
     clearTimeout(this.#pending.get(`splits:${id}`)?.timer);
@@ -171,6 +233,7 @@ export class BudgetState {
     if (!this.#supabase) {
       const tx: Transaction = { ...draft, id: crypto.randomUUID(), splits: [] };
       this.transactions.push(tx);
+      this.#applyRule();
       return tx.id;
     }
 
@@ -189,6 +252,7 @@ export class BudgetState {
 
     const tx = { ...data, amount: Number(data.amount), splits: [] } as Transaction;
     this.transactions.push(tx);
+    this.#applyRule();
     return tx.id;
   }
 
@@ -196,11 +260,13 @@ export class BudgetState {
     const index = this.transactions.findIndex((t) => t.id === id);
     if (index === -1) return;
     const [removed] = this.transactions.splice(index, 1);
+    this.#applyRule();
     if (!this.#supabase) return;
 
     const { error } = await this.#db.from('transactions').delete().eq('id', id);
     if (error) {
       this.transactions.splice(index, 0, removed); // rollback
+      this.#applyRule();
       this.error = `Suppression impossible : ${error.message}`;
     }
   }

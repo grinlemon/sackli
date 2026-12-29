@@ -9,6 +9,7 @@
     splitPreset
   } from '$lib/budget/calc';
   import { memberColor } from '$lib/budget/colors';
+  import { BALANCE_LABELS } from '$lib/budget/ui';
   import Chevron from './Chevron.svelte';
   import type { BudgetState } from '$lib/budget/state.svelte';
   import { money } from '$lib/format';
@@ -26,6 +27,9 @@
    * Le panneau a un curseur par membre, quel que soit leur nombre : bouger
    * l'un rééquilibre les autres (`rebalance`), si bien que le total reste à
    * 100 % et que la valeur lue est celle qu'on vient de choisir.
+   *
+   * Une dépense commune d'un budget qui suit une règle se lit sans se régler :
+   * une part posée à la main serait recalculée à la modification suivante.
    */
   interface Props {
     tx: Transaction;
@@ -37,6 +41,8 @@
   let { tx, members, sheet, roomy = false }: Props = $props();
 
   const uid = $props.id();
+
+  const rule = $derived(sheet.followsRule(tx) ? sheet.balanceMode : null);
 
   const percents = $derived(splitPercents(tx, members));
   const preset = $derived(splitPreset(tx, sheet.transactions, members));
@@ -118,6 +124,32 @@
     if (open && !panel?.contains(e.target as Node)) panel?.hidePopover();
   }}
 />
+
+{#snippet ruled(label: string)}
+  <div class="flex flex-col {roomy ? 'gap-3' : 'gap-2.5'}">
+    {#each members as member, k (member.id)}
+      <span class="flex items-center gap-1.5 {roomy ? 'text-[14px]' : 'text-[12.5px]'}">
+        <i class="h-2 w-2 shrink-0 rounded-full" style="background: {memberColor(k)}"></i>
+        <b class="truncate font-semibold">{member.display_name}</b>
+        <span class="num ml-auto shrink-0 text-muted">{money(shareOf(tx, member.id, members))}</span>
+        <span class="num w-[42px] shrink-0 text-right">{percents.get(member.id) ?? 0} %</span>
+      </span>
+    {/each}
+    <p class="m-0 border-t border-line pt-2.5 text-[12px] text-muted">
+      Suit la règle <b class="text-fg">« {label} »</b>, recalculée à chaque modification du budget.
+    </p>
+    <button
+      type="button"
+      class="self-start rounded-control border border-line bg-panel px-2.5 text-[12px] hover:bg-bg {roomy
+        ? 'min-h-[44px]'
+        : 'py-1.5'}"
+      title="Les parts actuelles restent sur toutes les lignes communes, mais ne suivront plus les montants."
+      onclick={() => sheet.release()}
+    >
+      Quitter la règle et régler à la main
+    </button>
+  </div>
+{/snippet}
 
 {#snippet editor()}
   <div class="flex flex-col {roomy ? 'gap-3' : 'gap-2.5'}">
@@ -211,7 +243,7 @@
 {:else if roomy}
   <div class="flex flex-col gap-3">
     {@render bar('h-2')}
-    {@render editor()}
+    {#if rule}{@render ruled(BALANCE_LABELS[rule])}{:else}{@render editor()}{/if}
   </div>
 {:else}
   <button
@@ -246,7 +278,7 @@
       <b class="text-[13px]">Qui paie</b>
       <span class="num truncate text-[11.5px] text-muted">{tx.name || 'Sans nom'} · {money(monthlyAmount(tx))} / mois</span>
     </div>
-    {@render editor()}
+    {#if rule}{@render ruled(BALANCE_LABELS[rule])}{:else}{@render editor()}{/if}
   </div>
 {/if}
 

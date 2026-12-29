@@ -1,4 +1,7 @@
 import { fail } from '@sveltejs/kit';
+import { storedWeights } from '$lib/budget/calc';
+import { BALANCE_LABELS } from '$lib/budget/ui';
+import type { BalanceMode, BudgetMember } from '$lib/types';
 import type { Actions } from './$types';
 
 /** Les contraintes de la base sont la source de vérité ; on traduit juste. */
@@ -20,65 +23,47 @@ export const actions: Actions = {
   },
 
   /**
-   * Applique une même répartition à **toutes** les dépenses communes.
-   *
-   * Les parts arrivent en pourcentages et sont stockées sur une base de 10 000
-   * plutôt que 100 : `weight` est un `smallint`, et au centième de pourcent
-   * l'égalisation des restes tombe juste au centime près au lieu de laisser
-   * quelques francs d'écart. Le reste de l'app n'y voit rien, `shareOf`
-   * normalisant les poids ligne par ligne.
+   * Règle la répartition de **toutes** les dépenses communes : une règle, que
+   * le budget suivra d'elle-même, ou des parts libres écrites sur chaque ligne.
+   * Tout passe par `set_common_split()`, pour que la règle et les parts
+   * changent ensemble ou pas du tout.
    */
   balanceCommon: async ({ request, locals, params }) => {
     const form = await request.formData();
+    const mode = String(form.get('mode') ?? '');
 
-    const { data: members } = await locals.supabase
+    if (Object.hasOwn(BALANCE_LABELS, mode)) {
+      const { error } = await locals.supabase.rpc('set_common_split', { target: params.id, mode });
+      if (error) return fail(400, { error: error.message });
+      return {
+        ok: `Règle « ${BALANCE_LABELS[mode as BalanceMode]} » appliquée. La répartition suivra désormais vos modifications.`
+      };
+    }
+    if (mode !== 'free') return fail(400, { error: 'Règle de répartition inconnue.' });
+
+    const { data } = await locals.supabase
       .from('budget_members')
-      .select('id')
+      .select('id, budget_id, user_id, invite_email, display_name, position')
       .eq('budget_id', params.id)
       .order('position');
-    if (!members?.length) return fail(400, { error: 'Ce budget n\'a aucun membre.' });
+    const members = (data ?? []) as BudgetMember[];
+    if (!members.length) return fail(400, { error: 'Ce budget n\'a aucun membre.' });
 
-    const weights = members.map((m) => ({
-      member_id: m.id,
-      weight: Math.max(Math.round((Number(form.get(`part_${m.id}`)) || 0) * 100), 0)
-    }));
-    if (weights.reduce((a, w) => a + w.weight, 0) <= 0) {
+    const parts = new Map(
+      members.map((m) => [m.id, Math.max(Number(form.get(`part_${m.id}`)) || 0, 0)])
+    );
+    if (![...parts.values()].some((part) => part > 0)) {
       return fail(400, { error: 'Au moins une part doit être non nulle.' });
     }
 
-    const { data: common } = await locals.supabase
-      .from('transactions')
-      .select('id')
-      .eq('budget_id', params.id)
-      .eq('kind', 'expense')
-      .is('member_id', null);
-
-    const ids = (common ?? []).map((t) => t.id);
-    if (ids.length === 0) return fail(400, { error: 'Aucune dépense commune à répartir.' });
-
-    // Table rase : une ligne qui gardait une répartition réglée à la main doit
-    // suivre la nouvelle, sinon « toutes les lignes communes » serait faux.
-    const { error: cleared } = await locals.supabase
-      .from('transaction_splits')
-      .delete()
-      .in('transaction_id', ids);
-    if (cleared) return fail(400, { error: cleared.message });
-
-    // Des parts égales sont le défaut implicite du modèle : on n'écrit alors
-    // aucune ligne plutôt que de matérialiser ce qui va déjà de soi.
-    const uniform = weights.every((w) => w.weight === weights[0].weight);
-    if (!uniform) {
-      const rows = ids.flatMap((transaction_id) =>
-        weights.map((w) => ({ transaction_id, ...w }))
-      );
-      const { error } = await locals.supabase.from('transaction_splits').insert(rows);
-      if (error) return fail(400, { error: error.message });
-    }
-
-    const n = ids.length;
-    return {
-      ok: `Répartition appliquée à ${n} ligne${n > 1 ? 's' : ''} commune${n > 1 ? 's' : ''}.`
-    };
+    const weights = storedWeights(parts, members);
+    const { error } = await locals.supabase.rpc('set_common_split', {
+      target: params.id,
+      mode: null,
+      weights: weights && Object.fromEntries(weights)
+    });
+    if (error) return fail(400, { error: error.message });
+    return { ok: 'Répartition libre appliquée à toutes les lignes communes.' };
   },
 
   addMember: async ({ request, locals, params }) => {

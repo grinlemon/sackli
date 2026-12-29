@@ -15,7 +15,7 @@ const tx = (patch: Partial<Transaction>): Transaction => ({
 });
 
 const source = {
-  budget: { id: 'b', owner_id: 'u1', name: 'Budget familial', created_at: '' },
+  budget: { id: 'b', owner_id: 'u1', name: 'Budget familial', balance_mode: 'total' as const, created_at: '' },
   members: [member('alice', 'u1', 1), member('bob', 'u2', 2)],
   categories: [category('logement', null, 'Logement'), category('loyer', 'logement', 'Loyer')],
   transactions: [
@@ -63,6 +63,14 @@ describe('parseBackup', () => {
   it("relit ce que l'export produit, à l'identique", () => {
     const b = exported();
     expect(parseBackup(JSON.parse(JSON.stringify(b)))).toEqual({ ok: true, backup: b });
+  });
+
+  it('emporte la règle de répartition, et relit un fichier qui n\'en a pas', () => {
+    expect(exported().budget.balance_mode).toBe('total');
+    const ancien = { ...exported(), budget: { name: 'X' } };
+    expect(parseBackup(ancien)).toMatchObject({ ok: true, backup: { budget: { balance_mode: null } } });
+    const inconnue = { ...exported(), budget: { name: 'X', balance_mode: 'loto' } };
+    expect(parseBackup(inconnue)).toMatchObject({ ok: false, error: expect.stringContaining('règle') });
   });
 
   it("refuse ce qui n'est pas un export säckli", () => {
@@ -124,7 +132,7 @@ describe('parseBackup', () => {
   it('écarte les champs inconnus plutôt que de les envoyer à la base', () => {
     const b = { ...exported(), budget: { name: 'X', owner_id: 'pirate' } } as unknown;
     const parsed = parseBackup(b);
-    expect(parsed.ok && parsed.backup.budget).toEqual({ name: 'X' });
+    expect(parsed.ok && parsed.backup.budget).toEqual({ name: 'X', balance_mode: null });
   });
 });
 

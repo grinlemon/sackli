@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { beforeNavigate } from '$app/navigation';
+  import { beforeNavigate, invalidate } from '$app/navigation';
   import { monthlyAmount } from '$lib/budget/calc';
   import {
     DEFAULT_SORT,
@@ -23,7 +23,7 @@
   import TransactionSheet from '$lib/components/TransactionSheet.svelte';
   import { money } from '$lib/format';
   import type { SupabaseClient } from '@supabase/supabase-js';
-  import { categoryTree, type BudgetCategory, type BudgetMember, type Transaction, type TxKind } from '$lib/types';
+  import { categoryTree, type BalanceMode, type BudgetCategory, type BudgetMember, type Transaction, type TxKind } from '$lib/types';
 
   /**
    * L'écran « Budget » : la grille, ses filtres, ses cartes mobiles. Sorti de
@@ -34,7 +34,7 @@
     data: {
       /** null : rien n'est écrit (démo). */
       supabase: SupabaseClient | null;
-      budget: { id: string };
+      budget: { id: string; balance_mode?: BalanceMode | null };
       members: BudgetMember[];
       categories: BudgetCategory[];
       transactions: Transaction[];
@@ -45,7 +45,8 @@
   let { data }: Props = $props();
 
   const sheet = $derived(
-    data.sheet ?? new BudgetState(data.supabase, data.budget.id, data.transactions, data.members)
+    data.sheet ??
+      new BudgetState(data.supabase, data.budget.id, data.transactions, data.members, data.budget.balance_mode)
   );
 
   let filters = $state<TxFilters>({ ...EMPTY_FILTERS });
@@ -172,8 +173,17 @@
     sort = key === DEFAULT_SORT.key ? { ...DEFAULT_SORT } : { key, dir };
   }
 
-  // Ne jamais quitter la page en laissant une frappe non écrite.
-  beforeNavigate(() => sheet.flush());
+  // Ne jamais quitter la page en laissant une frappe non écrite. Les autres
+  // écrans du budget gardent le chargement d'avant ces écritures : on le rejoue
+  // une fois la base à jour, sans quoi l'Analyse montrerait les anciens montants.
+  beforeNavigate(({ willUnload, complete }) => {
+    const written = sheet.flush();
+    if (willUnload || !data.supabase) return;
+    Promise.all([written, complete]).then(
+      () => invalidate('budget:lines'),
+      () => {} // navigation abandonnée : la grille est restée à l'écran
+    );
+  });
 
   const tabs = [
     { key: 'all' as const, label: 'Toutes' },

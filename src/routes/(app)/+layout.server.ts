@@ -12,7 +12,7 @@ export const load: LayoutServerLoad = async ({ locals, url }) => {
 
   const { data: budgets } = await locals.supabase
     .from('budgets')
-    .select('id, owner_id, name, created_at')
+    .select('id, owner_id, name, balance_mode, created_at')
     .order('created_at', { ascending: true });
 
   return {
